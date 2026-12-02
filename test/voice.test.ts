@@ -5,7 +5,7 @@ import type { VoiceConnection } from "@discordjs/voice";
 
 const mocks = vi.hoisted(() => ({
   prisma: {
-    guildSettings: { findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+    guildSettings: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   },
   entersState: vi.fn(),
   getVoiceConnection: vi.fn(),
@@ -75,6 +75,7 @@ function lastConnection(): FakeConnection {
 }
 
 const clearCall = { where: { guildId: "g-1" }, data: { voiceChannelId: null } };
+const clearParkedCall = { ...clearCall, where: { ...clearCall.where, voiceChannelId: "c-1" } };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -83,6 +84,7 @@ beforeEach(() => {
   mocks.entersState.mockRejectedValue(new Error("timeout"));
   mocks.getVoiceConnection.mockReturnValue(null);
   mocks.joinVoiceChannel.mockImplementation(() => new FakeConnection());
+  mocks.prisma.guildSettings.findUnique.mockResolvedValue({ voiceChannelId: "c-1" });
 });
 
 describe("VoiceService — persistence", () => {
@@ -125,6 +127,9 @@ describe("VoiceService — join / leave", () => {
     svc.joinPresence(guild, "c-1");
     const conn = lastConnection();
     mocks.getVoiceConnection.mockReturnValue(conn);
+    mocks.prisma.guildSettings.updateMany.mockImplementationOnce(async () => {
+      expect(conn.destroyed).toBe(false);
+    });
     await expect(svc.leavePresence("g-1")).resolves.toBe(true);
     expect(conn.destroyed).toBe(true);
     expect(svc.isDesired("g-1", "c-1")).toBe(false);
@@ -158,6 +163,7 @@ describe("VoiceService — join / leave", () => {
     ]));
     svc.joinPresence(guild, "c-1");
     svc.joinPresence(guild, "c-2"); // same connection moved to a new channel
+    mocks.prisma.guildSettings.findUnique.mockResolvedValue({ voiceChannelId: "c-2" });
     expect(svc.isDesired("g-1", "c-2")).toBe(true);
 
     shared.emit("disconnected", {}, { reason: 0, closeCode: 4014 });
@@ -171,6 +177,22 @@ describe("VoiceService — join / leave", () => {
 });
 
 describe("VoiceService — drop recovery", () => {
+  it("does not rejoin when another process has cleared the saved target", async () => {
+    const svc = new VoiceService();
+    const guild = makeGuild("g-1", new Map([["c-1", makeChannel()]]));
+    svc.joinPresence(guild, "c-1");
+    const conn = lastConnection();
+    const destroy = vi.spyOn(conn, "destroy");
+    mocks.prisma.guildSettings.findUnique.mockResolvedValue({ voiceChannelId: null });
+
+    await svc.handleDrop(guild, "c-1", conn as unknown as VoiceConnection);
+
+    expect(destroy).toHaveBeenCalledWith(false);
+    expect(svc.isDesired("g-1", "c-1")).toBe(false);
+    expect(mocks.joinVoiceChannel).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.guildSettings.updateMany).not.toHaveBeenCalled();
+  });
+
   it("ignores a drop for a channel that is no longer desired", async () => {
     const svc = new VoiceService();
     const conn = new FakeConnection();
@@ -230,7 +252,7 @@ describe("VoiceService — drop recovery", () => {
     const conn = lastConnection();
     await svc.handleDrop(guild, "c-1", conn as unknown as VoiceConnection);
     expect(mocks.joinVoiceChannel).toHaveBeenCalledTimes(1);
-    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearCall);
+    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearParkedCall);
   });
 
   it("clears state when the bot lacks Connect permission to rejoin", async () => {
@@ -240,7 +262,7 @@ describe("VoiceService — drop recovery", () => {
     const conn = lastConnection();
     await svc.handleDrop(guild, "c-1", conn as unknown as VoiceConnection);
     expect(mocks.joinVoiceChannel).toHaveBeenCalledTimes(1);
-    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearCall);
+    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearParkedCall);
   });
 
   it("stops retrying after MAX_REJOIN_ATTEMPTS and clears state", async () => {
@@ -252,7 +274,7 @@ describe("VoiceService — drop recovery", () => {
     }
     // initial join + 2 successful rejoins, then the third failure clears state
     expect(mocks.joinVoiceChannel).toHaveBeenCalledTimes(3);
-    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearCall);
+    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearParkedCall);
   });
 });
 
@@ -266,7 +288,7 @@ describe("VoiceService — channel deletion", () => {
     await svc.onChannelDeleted("g-1", "c-1");
     expect(conn.destroyed).toBe(true);
     expect(svc.isDesired("g-1", "c-1")).toBe(false);
-    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearCall);
+    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearParkedCall);
   });
 
   it("ignores deletion of a channel it is not parked in", async () => {
@@ -278,6 +300,21 @@ describe("VoiceService — channel deletion", () => {
 });
 
 describe("VoiceService — startup rejoin", () => {
+  it("does not restore a startup target read before a concurrent leave", async () => {
+    const svc = new VoiceService();
+    const guild = makeGuild("g-1", new Map([["c-1", makeChannel()]]));
+    mocks.prisma.guildSettings.findMany.mockResolvedValue([{ guildId: "g-1", voiceChannelId: "c-1" }]);
+    let finishRead!: (row: { voiceChannelId: string }) => void;
+    mocks.prisma.guildSettings.findUnique.mockReturnValueOnce(new Promise((resolve) => { finishRead = resolve; }));
+    const recovery = svc.rejoinPersisted(makeClient(new Map([["g-1", guild]])));
+    await vi.waitFor(() => expect(mocks.prisma.guildSettings.findUnique).toHaveBeenCalled());
+    await svc.leavePresence("g-1");
+    finishRead({ voiceChannelId: "c-1" });
+
+    await expect(recovery).resolves.toBe(0);
+    expect(mocks.joinVoiceChannel).not.toHaveBeenCalled();
+  });
+
   it("does not rejoin persisted targets once shutdown has begun", async () => {
     mocks.prisma.guildSettings.findMany.mockResolvedValue([{ guildId: "g-1", voiceChannelId: "c-1" }]);
     const guild = makeGuild("g-1", new Map([["c-1", makeChannel("c-1")]]));
@@ -303,7 +340,7 @@ describe("VoiceService — startup rejoin", () => {
     const svc = new VoiceService();
     await expect(svc.rejoinPersisted(makeClient(new Map()))).resolves.toBe(0);
     expect(mocks.joinVoiceChannel).not.toHaveBeenCalled();
-    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearCall);
+    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearParkedCall);
   });
 
   it("clears a persisted target whose channel is gone", async () => {
@@ -312,7 +349,7 @@ describe("VoiceService — startup rejoin", () => {
     const guild = makeGuild("g-1", new Map());
     await svc.rejoinPersisted(makeClient(new Map([["g-1", guild]])));
     expect(mocks.joinVoiceChannel).not.toHaveBeenCalled();
-    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearCall);
+    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearParkedCall);
   });
 
   it("clears a persisted target when the bot lacks Connect permission", async () => {
@@ -321,7 +358,7 @@ describe("VoiceService — startup rejoin", () => {
     const svc = new VoiceService();
     await svc.rejoinPersisted(makeClient(new Map([["g-1", guild]])));
     expect(mocks.joinVoiceChannel).not.toHaveBeenCalled();
-    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearCall);
+    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearParkedCall);
   });
 
   it("clears a persisted target in a non-allowlisted guild", async () => {
@@ -332,7 +369,7 @@ describe("VoiceService — startup rejoin", () => {
     const svc = new VoiceService();
     await svc.rejoinPersisted(makeClient(new Map([["g-1", guild]])));
     expect(mocks.joinVoiceChannel).not.toHaveBeenCalled();
-    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearCall);
+    expect(mocks.prisma.guildSettings.updateMany).toHaveBeenCalledWith(clearParkedCall);
   });
 });
 

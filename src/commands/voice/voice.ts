@@ -44,8 +44,7 @@ async function execute(interaction: ChatInputCommandInteraction): Promise<void> 
       });
     }
 
-    await voiceService.persistTarget(guild.id, channel.id);
-    voiceService.joinPresence(guild, channel.id);
+    await voiceService.parkPresence(guild, channel.id);
 
     await interaction.reply({
       content: `🔇 Parked in **${channel.name}** — deafened and muted. I will stay here until \`/voice leave\`, even across restarts.`,

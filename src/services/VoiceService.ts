@@ -11,6 +11,7 @@ import {
 import { prisma } from "../database/prisma.js";
 import { log } from "../utils/logger.js";
 import { allowedGuildIds, isGuildAllowed } from "../config/guildAllowlist.js";
+import { withWorkflowLock } from "../utils/workflowLock.js";
 
 /**
  * Voice presence service. `/voice join` parks the bot in a voice channel —
@@ -36,6 +37,8 @@ const MAX_REJOIN_ATTEMPTS = 3;
 export class VoiceService {
   /** Fast in-memory view of the desired channel per guild (seeded from DB). */
   private readonly desired = new Map<string, string>();
+  /** Startup snapshots must not override a voice command handled in this process. */
+  private readonly manualTargets = new Set<string>();
   /** Consecutive failed fresh-rejoin attempts per guild (reset on Ready). */
   private readonly failedRejoins = new Map<string, number>();
   /** Connections whose reconnect listeners are already attached. */
@@ -83,14 +86,33 @@ export class VoiceService {
   }
 
   /** Clear the persisted target; updateMany never throws when the row is missing. */
-  async clearTarget(guildId: string): Promise<void> {
-    await prisma.guildSettings.updateMany({ where: { guildId }, data: { voiceChannelId: null } });
+  async clearTarget(guildId: string, expectedChannelId?: string): Promise<void> {
+    await prisma.guildSettings.updateMany({
+      where: { guildId, ...(expectedChannelId ? { voiceChannelId: expectedChannelId } : {}) },
+      data: { voiceChannelId: null },
+    });
+  }
+
+  private async isPersistedTarget(guildId: string, channelId: string): Promise<boolean> {
+    const settings = await prisma.guildSettings.findUnique({
+      where: { guildId },
+      select: { voiceChannelId: true },
+    });
+    return settings?.voiceChannelId === channelId;
+  }
+
+  async parkPresence(guild: Guild, channelId: string): Promise<void> {
+    await withWorkflowLock(`voice:${guild.id}`, async () => {
+      await this.persistTarget(guild.id, channelId);
+      this.manualTargets.add(guild.id);
+      this.joinPresence(guild, channelId);
+    });
   }
 
   // ------------------------------------------------------------------ lifecycle
 
   /**
-   * Park the bot in a channel: remember + persist the target, join, and arm
+   * Connect to a channel: remember the target, join, and arm
    * the reconnect handlers. Rejoining is handled on every live drop; a fresh
    * connection is created after the old one is destroyed, re-arming handlers.
    */
@@ -132,20 +154,26 @@ export class VoiceService {
 
   /** Leave the channel and clear all state. Returns false if not in voice. */
   async leavePresence(guildId: string): Promise<boolean> {
-    this.desired.delete(guildId);
-    this.failedRejoins.delete(guildId);
-    const connection = getVoiceConnection(guildId);
-    if (!connection) {
-      await this.clearTarget(guildId);
-      return false;
-    }
-    try {
+    return withWorkflowLock(`voice:${guildId}`, async () => {
+      const previous = this.desired.get(guildId);
+      const hadManualTarget = this.manualTargets.has(guildId);
+      this.manualTargets.add(guildId);
+      this.desired.delete(guildId);
+      try {
+        // Other recovery processes must see the cleared target before Discord
+        // notifies them that the connection dropped.
+        await this.clearTarget(guildId);
+      } catch (err) {
+        if (previous) this.desired.set(guildId, previous);
+        if (!hadManualTarget) this.manualTargets.delete(guildId);
+        throw err;
+      }
+      this.failedRejoins.delete(guildId);
+      const connection = getVoiceConnection(guildId);
+      if (!connection || connection.state.status === VoiceConnectionStatus.Destroyed) return false;
       connection.destroy();
-    } catch (err) {
-      log.warn(`Voice connection already destroyed in guild ${guildId}`, err);
-    }
-    await this.clearTarget(guildId);
-    return true;
+      return true;
+    });
   }
 
   /**
@@ -158,28 +186,33 @@ export class VoiceService {
     const targets = await this.getPersistedTargets();
     let rejoined = 0;
     for (const { guildId, channelId } of targets) {
+      if (this.shuttingDown) break;
+      if (this.manualTargets.has(guildId) || this.desired.has(guildId)) continue;
       const guild = client.guilds.cache.get(guildId);
       if (!guild) {
-        await this.clearTarget(guildId);
+        await this.clearTarget(guildId, channelId);
         log.warn(`Cleared persisted /voice target: bot is not in guild ${guildId}.`);
         continue;
       }
       if (allowedGuildIds.size > 0 && !isGuildAllowed(guildId)) {
-        await this.clearTarget(guildId);
+        await this.clearTarget(guildId, channelId);
         log.warn(`Cleared persisted /voice target: guild ${guildId} is not allowlisted.`);
         continue;
       }
       const channel = guild.channels.cache.get(channelId);
       if (!channel || !channel.isVoiceBased()) {
-        await this.clearTarget(guildId);
+        await this.clearTarget(guildId, channelId);
         log.warn(`Cleared persisted /voice target: channel ${channelId} no longer exists in guild ${guildId}.`);
         continue;
       }
       if (!canJoinChannel(guild, channel)) {
-        await this.clearTarget(guildId);
+        await this.clearTarget(guildId, channelId);
         log.warn(`Cleared persisted /voice target: no Connect permission for channel ${channelId}.`);
         continue;
       }
+      if (!(await this.isPersistedTarget(guildId, channelId))) continue;
+      if (this.shuttingDown) break;
+      if (this.manualTargets.has(guildId) || this.desired.has(guildId)) continue;
       this.joinPresence(guild, channelId);
       rejoined += 1;
       log.info(`Rejoined persisted /voice channel ${channelId} in guild ${guildId}.`);
@@ -208,9 +241,21 @@ export class VoiceService {
       // No auto-reconnect (e.g. 4014 kick/move/delete) — recover manually.
     }
 
-    // State may have changed while waiting (leave, shutdown, another recovery).
+    // A different process may have cleared or changed the parked target.
+    if (this.shuttingDown || !this.isDesired(guild.id, channelId)) return;
+    const stillParked = await this.isPersistedTarget(guild.id, channelId);
     if (this.shuttingDown || !this.isDesired(guild.id, channelId)) return;
     if (connection.state.status === VoiceConnectionStatus.Destroyed) return;
+
+    if (!stillParked) {
+      this.desired.delete(guild.id);
+      this.failedRejoins.delete(guild.id);
+      // Release only this instance's connection. A newer session may own voice.
+      connection.destroy(false);
+      return;
+    }
+    // The connection may have recovered while the database check was in flight.
+    if (connection.state.status !== VoiceConnectionStatus.Disconnected) return;
 
     try {
       connection.destroy();
@@ -221,11 +266,11 @@ export class VoiceService {
 
     const channel = guild.channels.cache.get(channelId);
     if (!channel || !channel.isVoiceBased() || !canJoinChannel(guild, channel)) {
-      await this.clearState(guild.id, `Voice rejoin failed: channel ${channelId} is gone or not joinable — cleared /voice state.`);
+      await this.clearState(guild.id, channelId, `Voice rejoin failed: channel ${channelId} is gone or not joinable — cleared /voice state.`);
       return;
     }
     if ((this.failedRejoins.get(guild.id) ?? 0) >= MAX_REJOIN_ATTEMPTS) {
-      await this.clearState(guild.id, `Voice rejoin failed ${MAX_REJOIN_ATTEMPTS} times in guild ${guild.id} — cleared /voice state.`);
+      await this.clearState(guild.id, channelId, `Voice rejoin failed ${MAX_REJOIN_ATTEMPTS} times in guild ${guild.id} — cleared /voice state.`);
       return;
     }
 
@@ -244,13 +289,13 @@ export class VoiceService {
         log.warn(`Voice connection already destroyed in guild ${guildId}`, err);
       }
     }
-    await this.clearState(guildId, `Parked voice channel ${channelId} was deleted — cleared /voice state.`);
+    await this.clearState(guildId, channelId, `Parked voice channel ${channelId} was deleted — cleared /voice state.`);
   }
 
-  private async clearState(guildId: string, reason: string): Promise<void> {
+  private async clearState(guildId: string, channelId: string, reason: string): Promise<void> {
     this.desired.delete(guildId);
     this.failedRejoins.delete(guildId);
-    await this.clearTarget(guildId);
+    await this.clearTarget(guildId, channelId);
     log.warn(reason);
   }
 }
