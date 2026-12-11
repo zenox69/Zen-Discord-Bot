@@ -12,7 +12,11 @@ const VOICE_REJOIN_STARTUP_DELAY_MS = 12_000;
 export function onReady(client: Client): void {
   if (!client.user) return;
   client.user.setPresence({
-    activities: [{ name: "Marketplace | /setup", type: ActivityType.Watching }],
+    activities: [{
+      name: "Market Place",
+      type: ActivityType.Playing,
+      state: "Roblox verification • Orders • Support",
+    }],
     status: "online",
   });
   // Guild allowlist: proactively leave any server that is not listed when
